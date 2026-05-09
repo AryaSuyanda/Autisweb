@@ -1,0 +1,176 @@
+import streamlit as st
+import tensorflow as tf
+from tensorflow.keras.applications import VGG19
+from tensorflow.keras import layers, models
+import numpy as np
+from PIL import Image
+import cv2
+import dlib
+import matplotlib.pyplot as plt
+
+# --- 1. CONFIG & RESOURCES ---
+st.set_page_config(page_title="Autism Detection Dashboard v9", layout="wide")
+
+@st.cache_resource
+def load_assets():
+    # Model Deteksi Wajah (OpenCV DNN)
+    net = cv2.dnn.readNetFromCaffe("deploy.prototxt", "res10_300x300_ssd_iter_140000_fp16.caffemodel")
+    # Model Landmark (Dlib)
+    predictor = dlib.shape_predictor("shape_predictor_68_face_landmarks.dat")
+    return net, predictor
+
+@st.cache_resource
+def load_trained_model():
+    # Membangun arsitektur sesuai v9 (Input 150x224)
+    base_model = VGG19(weights=None, include_top=False, input_shape=(150, 224, 3))
+    x = base_model.output
+    x = layers.GlobalAveragePooling2D()(x)
+    x = layers.Dense(256, activation='relu')(x)
+    x = layers.Dropout(0.5)(x)
+    x = layers.Dense(128, activation='relu')(x)
+    x = layers.Dropout(0.3)(x)
+    output = layers.Dense(1, activation='sigmoid')(x)
+    
+    model = models.Model(inputs=base_model.input, outputs=output)
+    model.load_weights('H2O_classification_model_checkpoint.weights.h5')
+    return model
+
+# --- 2. FUNGSI HELPER (RESIZE & CROP v9) ---
+
+def resize_with_padding(image, target_size=(224, 150)):
+    target_w, target_h = target_size
+    h, w = image.shape[:2]
+    aspect_ratio_img = w / h
+    aspect_ratio_target = target_w / target_h
+
+    if aspect_ratio_img > aspect_ratio_target:
+        new_w = target_w
+        new_h = int(new_w / aspect_ratio_img)
+    else:
+        new_h = target_h
+        new_w = int(new_h * aspect_ratio_img)
+
+    resized_img = cv2.resize(image, (new_w, new_h))
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    y_offset = (target_h - new_h) // 2
+    x_offset = (target_w - new_w) // 2
+    canvas[y_offset:y_offset + new_h, x_offset:x_offset + new_w] = resized_img
+    return canvas
+
+def run_v9_preprocessing(pil_img, dnn_net, landmark_predictor):
+    # Konversi ke OpenCV BGR
+    img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    (h, w) = img.shape[:2]
+
+    # Deteksi Wajah
+    blob = cv2.dnn.blobFromImage(cv2.resize(img, (300, 300)), 1.0, (300, 300), (104.0, 177.0, 123.0))
+    dnn_net.setInput(blob)
+    detections = dnn_net.forward()
+    best_idx = np.argmax(detections[0, 0, :, 2])
+    
+    if detections[0, 0, best_idx, 2] < 0.4: return None, None
+
+    box = detections[0, 0, best_idx, 3:7] * np.array([w, h, w, h])
+    (startX, startY, endX, endY) = box.astype("int")
+    dlib_rect = dlib.rectangle(left=startX, top=startY, right=endX, bottom=endY)
+
+    try:
+        shape = landmark_predictor(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), dlib_rect)
+        points = np.array([[p.x, p.y] for p in shape.parts()])
+        
+        # Hitung Rotasi (Mata)
+        left_eye = points[36:42].mean(axis=0)
+        right_eye = points[42:48].mean(axis=0)
+        angle = np.degrees(np.arctan2(right_eye[1] - left_eye[1], right_eye[0] - left_eye[0]))
+
+        # Kalkulasi Batas v9 (Dahi - Hidung)
+        eye_dist = np.linalg.norm(left_eye - right_eye)
+        eyebrow_y = min(p[1] for p in points[17:27])
+        nose_tip_y = points[33][1]
+        
+        top_y = int(eyebrow_y - eye_dist * 0.7)
+        bottom_y = int(nose_tip_y + eye_dist * 0.15)
+        
+        eye_left_x = min(p[0] for p in points[36:42])
+        eye_right_x = max(p[0] for p in points[42:48])
+        padding_x = int(eye_dist * 0.35)
+        left_x, right_x = eye_left_x - padding_x, eye_right_x + padding_x
+        
+        # Rotasi & Warping
+        crop_center = (int((left_x + right_x) / 2), int((top_y + bottom_y) / 2))
+        M = cv2.getRotationMatrix2D(crop_center, angle, 1.0)
+        warped = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC)
+        
+        # Transformasi Koordinat Crop
+        pts = np.array([[left_x, top_y], [right_x, bottom_y]])
+        ones = np.ones(shape=(len(pts), 1))
+        pts_ones = np.concatenate([pts, ones], axis=1)
+        rotated_pts = pts_ones.dot(M.T)
+        
+        rx1, ry1 = rotated_pts[0]
+        rx2, ry2 = rotated_pts[1]
+        x_s, x_e = max(0, int(min(rx1, rx2))), min(w, int(max(rx1, rx2)))
+        y_s, y_e = max(0, int(min(ry1, ry2))), min(h, int(max(ry1, ry2)))
+        
+        cropped = warped[y_s:y_e, x_s:x_e]
+        final_crop = resize_with_padding(cropped, (224, 150))
+        
+        # Gambar Landmark untuk Visualisasi
+        img_viz = img.copy()
+        for i in list(range(17, 48)) + [33]:
+            cv2.circle(img_viz, (points[i][0], points[i][1]), 3, (0, 255, 0), -1)
+
+        return cv2.cvtColor(img_viz, cv2.COLOR_BGR2RGB), cv2.cvtColor(final_crop, cv2.COLOR_BGR2RGB)
+    except:
+        return None, None
+
+# --- 3. DASHBOARD MAIN ---
+st.title("Autism Detection v9 Dashboard 🧩")
+st.write("Sistem mendeteksi autisme berdasarkan pola area dahi, mata, dan hidung.")
+
+net, predictor = load_assets()
+
+upload = st.file_uploader("Unggah foto wajah anak...", type=['jpg','png','jpeg'])
+
+if upload:
+    image = Image.open(upload)
+    
+    with st.spinner("Mendeteksi Landmark & Memotong Area v9..."):
+        viz_img, crop_img = run_v9_preprocessing(image, net, predictor)
+
+    if viz_img is not None:
+        col1, col2 = st.columns(2)
+        with col1:
+            st.image(viz_img, caption="Landmarks Terdeteksi", use_container_width=True)
+        with col2:
+            st.image(crop_img, caption="Hasil Crop v9 (Input Model)", use_container_width=True)
+        
+        st.write("---")
+        
+        with st.spinner("Model sedang memproses prediksi..."):
+            model = load_trained_model()
+            # Preprocessing input
+            input_arr = crop_img.astype('float32') / 255.0
+            input_arr = np.expand_dims(input_arr, axis=0)
+            
+            # Prediksi
+            prediction = model.predict(input_arr, verbose=0)[0][0]
+            prob_normal = float(prediction)
+            prob_autism = 1.0 - prob_normal
+            
+            # Hasil
+            label = "Autism" if prob_autism > 0.5 else "Normal"
+            conf = prob_autism if prob_autism > 0.5 else prob_normal
+            color = "error" if label == "Autism" else "success"
+
+        st.subheader(f"Hasil Prediksi: :{color}[{label}]")
+        st.metric("Confidence Level", f"{conf*100:.2f}%")
+        st.progress(conf)
+        
+        # Grafik Probabilitas
+        fig, ax = plt.subplots(figsize=(10, 2))
+        ax.barh(['Autism', 'Normal'], [prob_autism, prob_normal], color=['#ff4b4b', '#1f77b4'])
+        ax.set_xlim(0, 1)
+        st.pyplot(fig)
+    else:
+        st.error("Wajah atau landmark tidak ditemukan. Gunakan foto yang lebih jelas.")
